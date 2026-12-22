@@ -1,0 +1,74 @@
+services:
+  # Default 1-click service: local non-custodial Grid Planner & State Monitor (no keys needed)
+  # Run: docker compose up
+  # Open: http://127.0.0.1:8787
+  grid-ui:
+    build: .
+    container_name: hl-spot-grid-ui
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - grid_data:/app/data:ro
+    command:
+      - python3
+      - web_ui.py
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8787"
+      - --state-file
+      - /app/data/grid_state.json
+
+  # One-time setup: sign Hyperliquid ApproveBuilderFee with Main Wallet (key never stored on disk)
+  # Run: HL_MAIN_PRIVATE_KEY="0x..." docker compose --profile setup run --rm approve-builder
+  approve-builder:
+    build: .
+    profiles: ["setup"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - HL_MAIN_PRIVATE_KEY=${HL_MAIN_PRIVATE_KEY:-}
+      - GRID_FEE_BPS=${GRID_FEE_BPS:-5}
+      - GRID_TESTNET=${GRID_TESTNET:-false}
+    command:
+      - sh
+      - -c
+      - |
+        set -- --approve-builder --fee-bps "$${GRID_FEE_BPS:-5}"
+        if [ "$${GRID_TESTNET:-false}" = "true" ]; then set -- "$$@" --testnet; fi
+        exec python3 spot_grid_bot.py "$$@"
+
+  # Live 24/7 Spot Grid Bot using a non-custodial Hyperliquid API/Agent Wallet (NO withdrawal rights)
+  # Run: docker compose --profile live up -d grid-bot
+  grid-bot:
+    build: .
+    container_name: hl-spot-grid-bot
+    profiles: ["live"]
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - grid_data:/app/data
+    command:
+      - sh
+      - -c
+      - |
+        set -- --run \
+          --coin "$${GRID_COIN:-HYPE/USDC}" \
+          --lower "$${GRID_LOWER:-50}" \
+          --upper "$${GRID_UPPER:-80}" \
+          --grids "$${GRID_LEVELS:-8}" \
+          --mode "$${GRID_MODE:-geometric}" \
+          --capital "$${GRID_CAPITAL:-120}" \
+          --fee-bps "$${GRID_FEE_BPS:-5}" \
+          --poll-interval "$${GRID_POLL_INTERVAL:-10}" \
+          --state-file /app/data/grid_state.json
+        if [ "$${GRID_TESTNET:-false}" = "true" ]; then set -- "$$@" --testnet; fi
+        if [ "$${GRID_CANCEL_ON_EXIT:-true}" = "true" ]; then set -- "$$@" --cancel-on-exit; fi
+        exec python3 spot_grid_bot.py "$$@"
+
+volumes:
+  grid_data:

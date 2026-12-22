@@ -1,12 +1,15 @@
 """
-Hyperliquid Spot Grid Bot (Non-Custodial) — v0.3
+Hyperliquid Spot Grid Bot (Non-Custodial) — v0.4
 ------------------------------------------------
 Open-source, non-custodial Spot Grid Trading Bot for Hyperliquid Spot markets
-(e.g. HYPE/USDC, UBTC/USDC, UETH/USDC, PURR/USDC).
+(e.g. HYPE/USDC, UBTC/USDC, UETH/USDC, USOL/USDC, PURR/USDC).
 
 Features:
-- Friendly spot pair resolution (`HYPE`, `HYPE/USDC`, or `@107` -> canonical Hyperliquid pair).
-- Dry-run planner (`--plan`) with optional live mid-price & `szDecimals` lookup (`--live-price`).
+- Friendly spot pair resolution (`HYPE`, `HYPE/USDC`, `BTC/USDC`, `ETH/USDC`, `SOL/USDC`,
+  or `@107` -> canonical Hyperliquid pair).
+- Local non-custodial Web UI (`web_ui.py`) + 1-click Docker setup (`docker compose up`).
+- Dry-run planner (`--plan`) with optional live mid-price & `szDecimals` lookup (`--live-price`)
+  and grid spacing / fee capture metrics.
 - Hyperliquid Spot precision rounding (`szDecimals`, 5 significant figures, max `8 - szDecimals` decimals).
 - Balance-aware live deployment: if starting with 100% USDC, places BUY grid below market and
   automatically places upper SELL orders as buys fill.
@@ -34,6 +37,22 @@ DEFAULT_FEE_BPS = 5  # 5 bps = 0.05% (50 tenths of a basis point on Hyperliquid)
 MIN_ORDER_NOTIONAL_USD = 10.0  # Hyperliquid minimum spot order value
 HL_MAINNET_API = "https://api.hyperliquid.xyz"
 HL_TESTNET_API = "https://api.hyperliquid-testnet.xyz"
+VERSION = "0.4.0"
+
+# Friendly base-token aliases for Unit-bridged Spot assets on Hyperliquid
+SPOT_BASE_ALIASES: Dict[str, str] = {
+    "BTC": "UBTC",
+    "ETH": "UETH",
+    "SOL": "USOL",
+}
+
+POPULAR_SPOT_PAIRS: List[str] = [
+    "HYPE/USDC",
+    "UBTC/USDC",
+    "UETH/USDC",
+    "USOL/USDC",
+    "PURR/USDC",
+]
 
 
 def bps_to_hl_builder_f(fee_bps: int) -> int:
@@ -115,20 +134,26 @@ def resolve_spot_pair(coin_input: str, spot_meta: Dict[str, Any]) -> Dict[str, A
     else:
         want_base, want_quote = upper, "USDC"
 
-    for pair in spot_meta.get("universe", []):
-        base = tokens.get(pair["tokens"][0], {})
-        quote = tokens.get(pair["tokens"][1], {})
-        if base.get("name", "").upper() == want_base and quote.get("name", "").upper() == want_quote:
-            return {
-                "coin": pair["name"],
-                "base_name": base["name"],
-                "quote_name": quote["name"],
-                "sz_decimals": int(base.get("szDecimals", 2)),
-            }
+    candidate_bases = [want_base]
+    aliased = SPOT_BASE_ALIASES.get(want_base)
+    if aliased and aliased not in candidate_bases:
+        candidate_bases.append(aliased)
+
+    for candidate_base in candidate_bases:
+        for pair in spot_meta.get("universe", []):
+            base = tokens.get(pair["tokens"][0], {})
+            quote = tokens.get(pair["tokens"][1], {})
+            if base.get("name", "").upper() == candidate_base and quote.get("name", "").upper() == want_quote:
+                return {
+                    "coin": pair["name"],
+                    "base_name": base["name"],
+                    "quote_name": quote["name"],
+                    "sz_decimals": int(base.get("szDecimals", 2)),
+                }
 
     raise ValueError(
         f"Spot pair '{coin_input}' not found on Hyperliquid. "
-        "Try e.g. 'HYPE/USDC', '@107', 'UBTC/USDC', '@142', or 'PURR/USDC'."
+        "Try e.g. 'HYPE/USDC', 'UBTC/USDC' (or 'BTC/USDC'), 'UETH/USDC', 'USOL/USDC', or 'PURR/USDC'."
     )
 
 
@@ -426,11 +451,49 @@ def compute_counter_order_on_fill(
     )
 
 
+def compute_grid_metrics(levels: List[float], fee_bps: int = DEFAULT_FEE_BPS) -> Dict[str, Any]:
+    """Compute grid spacing percentages and estimated net profit capture per round-trip."""
+    if len(levels) < 2:
+        raise ValueError("levels must contain at least 2 price points")
+    ordered = sorted(levels)
+    step_pcts = [
+        ((ordered[i + 1] - ordered[i]) / ordered[i]) * 100.0
+        for i in range(len(ordered) - 1)
+        if ordered[i] > 0
+    ]
+    min_step_pct = min(step_pcts) if step_pcts else 0.0
+    max_step_pct = max(step_pcts) if step_pcts else 0.0
+    avg_step_pct = (sum(step_pcts) / len(step_pcts)) if step_pcts else 0.0
+    builder_fee_pct = fee_bps / 100.0
+    # Conservative round-trip net estimate (Hyperliquid base maker fee ~0.01% per side + builder fee on sell fill)
+    est_total_fee_pct = 0.02 + builder_fee_pct
+    est_net_step_pct = avg_step_pct - est_total_fee_pct
+    return {
+        "level_count": len(ordered),
+        "interval_count": len(step_pcts),
+        "min_step_pct": round(min_step_pct, 4),
+        "max_step_pct": round(max_step_pct, 4),
+        "avg_step_pct": round(avg_step_pct, 4),
+        "builder_fee_pct": round(builder_fee_pct, 4),
+        "est_total_fee_pct": round(est_total_fee_pct, 4),
+        "est_net_step_pct": round(est_net_step_pct, 4),
+        "tight_grid_warning": min_step_pct <= est_total_fee_pct,
+    }
+
+
 def format_grid_plan(plan: Dict[str, Any], coin: str, current_price: float) -> str:
     """Format readable summary table of the grid plan."""
     fee_bps = plan.get("fee_bps", DEFAULT_FEE_BPS)
     builder = plan.get("builder_address", DEFAULT_BUILDER_WALLET)
     fee_f = bps_to_hl_builder_f(fee_bps)
+    all_px = sorted(o["limit_px"] for o in (plan["buy_orders"] + plan["sell_orders"]))
+    spacing_line = ""
+    if len(all_px) >= 2:
+        metrics = compute_grid_metrics(all_px, fee_bps=fee_bps)
+        spacing_line = (
+            f"Grid Step Spacing:      {metrics['min_step_pct']:.2f}% - {metrics['max_step_pct']:.2f}% "
+            f"(avg {metrics['avg_step_pct']:.2f}%, est net ~{metrics['est_net_step_pct']:.2f}%/cycle)"
+        )
     lines = [
         "==================================================================",
         f"  HYPERLIQUID SPOT GRID BOT: {coin}",
@@ -438,9 +501,13 @@ def format_grid_plan(plan: Dict[str, Any], coin: str, current_price: float) -> s
         f"Current Market Price:   {current_price:,.4f}",
         f"Capital Allocated:      ${plan['total_capital']:,.2f} USD (${plan['usd_per_order']:,.2f} per order)",
         f"Builder Fee Attached:   {fee_bps} bps (f={fee_f}) -> {builder}",
+    ]
+    if spacing_line:
+        lines.append(spacing_line)
+    lines.extend([
         "",
         "BUY ORDERS (placed below current price):",
-    ]
+    ])
     for b in reversed(plan["buy_orders"]):
         lines.append(f"  [BUY]  {b['sz']:>8.4f} @ {b['limit_px']:>10.4f}  (~${b['sz']*b['limit_px']:>6.2f})")
     lines.append(f"--- CURRENT PRICE: {current_price:,.4f} ---")
@@ -528,13 +595,21 @@ class GridBotRunner:
     def _save_state(self) -> None:
         payload = {
             "coin": self.coin,
+            "base_name": self.base_name,
             "account": self.account_address,
+            "capital": self.capital,
+            "fee_bps": self.fee_bps,
             "levels": self.levels,
             "processed_tids": sorted(self.processed_tids)[-500:],
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-        with open(self.state_file, "w", encoding="utf-8") as f:
+        parent = os.path.dirname(self.state_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{self.state_file}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
+        os.replace(tmp_path, self.state_file)
 
     def verify_builder_approval(self) -> Tuple[bool, int]:
         """Check whether account_address has approved >= fee_bps for builder_address."""

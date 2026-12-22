@@ -14,11 +14,15 @@ SAMPLE_SPOT_META = {
         {"index": 1, "name": "PURR", "szDecimals": 0},
         {"index": 150, "name": "HYPE", "szDecimals": 2},
         {"index": 197, "name": "UBTC", "szDecimals": 5},
+        {"index": 221, "name": "UETH", "szDecimals": 4},
+        {"index": 254, "name": "USOL", "szDecimals": 3},
     ],
     "universe": [
         {"name": "PURR/USDC", "tokens": [1, 0]},
         {"name": "@107", "tokens": [150, 0]},
         {"name": "@142", "tokens": [197, 0]},
+        {"name": "@151", "tokens": [221, 0]},
+        {"name": "@156", "tokens": [254, 0]},
     ],
 }
 
@@ -34,12 +38,33 @@ def test_resolve_spot_pair_friendly_and_canonical_names():
     assert ubtc["coin"] == "@142"
     assert ubtc["sz_decimals"] == 5
 
+    # Friendly aliases BTC/ETH/SOL map cleanly to Unit-bridged Spot pairs
+    assert SGB.resolve_spot_pair("BTC/USDC", SAMPLE_SPOT_META)["coin"] == "@142"
+    assert SGB.resolve_spot_pair("btc", SAMPLE_SPOT_META)["base_name"] == "UBTC"
+    assert SGB.resolve_spot_pair("ETH/USDC", SAMPLE_SPOT_META)["coin"] == "@151"
+    assert SGB.resolve_spot_pair("SOL/USDC", SAMPLE_SPOT_META)["coin"] == "@156"
+
     purr = SGB.resolve_spot_pair("PURR/USDC", SAMPLE_SPOT_META)
     assert purr["coin"] == "PURR/USDC"
     assert purr["sz_decimals"] == 0
 
     with pytest.raises(ValueError):
         SGB.resolve_spot_pair("UNKNOWN/USDC", SAMPLE_SPOT_META)
+
+
+def test_compute_grid_metrics_and_tight_warning():
+    levels = SGB.calculate_grid_levels(50.0, 80.0, 8, mode="geometric")
+    metrics = SGB.compute_grid_metrics(levels, fee_bps=5)
+    assert metrics["level_count"] == 8
+    assert metrics["interval_count"] == 7
+    assert metrics["min_step_pct"] == pytest.approx(metrics["max_step_pct"], rel=1e-2)
+    assert metrics["avg_step_pct"] > 6.5
+    assert metrics["est_net_step_pct"] > 6.4
+    assert metrics["tight_grid_warning"] is False
+
+    tight_levels = SGB.calculate_grid_levels(100.0, 100.2, 6, mode="arithmetic")
+    tight_metrics = SGB.compute_grid_metrics(tight_levels, fee_bps=5)
+    assert tight_metrics["tight_grid_warning"] is True
 
 
 def test_calculate_geometric_grid_levels():
@@ -248,7 +273,7 @@ class _FakeExchange:
 
 
 def test_grid_bot_runner_deploy_balance_aware_rebalance_dedupe_and_cancel(tmp_path):
-    state_path = tmp_path / "state.json"
+    state_path = tmp_path / "nested" / "state.json"
     info = _FakeInfo(
         fills=[{"coin": "@107", "tid": 1, "side": "B", "px": "60.0", "sz": "0.5", "time": 1000}],
         open_orders=[

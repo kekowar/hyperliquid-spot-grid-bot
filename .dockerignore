@@ -1,0 +1,13 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+grid_state*.json
+data/
+tests/
